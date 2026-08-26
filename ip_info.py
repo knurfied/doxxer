@@ -12,6 +12,7 @@ Behavior:
  - Merges results using a corroboration-first rule so each field has only one chosen value.
  - Writes a .txt file with the exact format you requested and prints it.
  - Optionally writes a JSON file with the merged data (use -j).
+ - Opens the generated text file with the system default application (where supported).
 """
 from __future__ import annotations
 import argparse
@@ -21,6 +22,8 @@ import sys
 import time
 from collections import Counter, defaultdict
 from typing import Dict, List, Optional
+import os
+import subprocess
 
 try:
     import requests
@@ -276,6 +279,21 @@ def build_output_text(location: dict, ipinfo: dict) -> str:
     lines.append(f"VPN: {ipinfo.get('vpn','')}")
     return "\n".join(lines) + "\n"
 
+# Cross-platform: open a file with the default application where supported
+def open_text_file(path: str) -> None:
+    try:
+        if sys.platform.startswith("darwin"):
+            subprocess.run(["open", path], check=False)
+        elif os.name == "nt":
+            # Windows
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            # Assume Linux or other Unix-like: try xdg-open
+            subprocess.run(["xdg-open", path], check=False)
+    except Exception:
+        # Best-effort: don't fail the program if opening fails
+        pass
+
 # ---------- Main ----------
 def gather_info(ip_or_hostname: Optional[str]) -> dict:
     # Determine IP
@@ -426,6 +444,13 @@ def main():
     except Exception as e:
         print(f"Failed to write {args.output}: {e}", file=sys.stderr)
         sys.exit(1)
+
+    # Try to open the written text file with the default application (best-effort)
+    try:
+        open_text_file(args.output)
+    except Exception:
+        # ignore any errors opening the file
+        pass
 
     # Optionally write JSON
     if args.json_out:
